@@ -3,8 +3,10 @@
 
 import os,gc
 import math
+import tempfile
 import torch
 import folder_paths
+import comfy.system_memory
 import comfy.utils
 
 import numpy as np
@@ -39,6 +41,18 @@ def model_downlod(model_name="JunhaoZhuang/FlashVSR"):
         snapshot_download(repo_id=model_name, local_dir=model_dir, local_dir_use_symlinks=False, resume_download=True)
 
 FRAMES_PER_CHUNK = 16
+RAM_HEADROOM = 8 * 2**30
+
+def allocate_frames(shape):
+    count = math.prod(shape)
+    if count * 2 + RAM_HEADROOM <= comfy.system_memory.virtual_memory_available():
+        return torch.zeros(shape, dtype=torch.float16)
+    os.makedirs(folder_paths.get_temp_directory(), exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=folder_paths.get_temp_directory()) as file:
+        # Writing to a mapped file on a full disk kills the process, reserving the space first raises instead.
+        os.posix_fallocate(file.fileno(), 0, count * 2)
+        log(f"[FlashVSR] The output takes {count * 2 / 2**30:.1f} GiB, keeping it on disk", message_type='info')
+        return torch.from_file(file.name, shared=True, size=count, dtype=torch.float16).view(shape)
 
 def tensor2video(frames: torch.Tensor):
     video_squeezed = frames.squeeze(0)
@@ -275,8 +289,7 @@ def flashvsr(pipe, frames, scale, color_fix, tiled_vae, tiled_dit, tile_size, ti
             num_out = padded_frames
         out_H, out_W = H * scale, W * scale
 
-        # Every step rounds these values to fp16: the rounding is part of the output.
-        final_output = torch.zeros((num_out, out_H, out_W, C), dtype=torch.float32)
+        final_output = allocate_frames((num_out, out_H, out_W, C))
         weight_sum = torch.zeros((1, out_H, out_W, 1), dtype=torch.float16)
         tile_coords = calculate_tile_coords(H, W, tile_size, tile_overlap)
 
@@ -288,7 +301,7 @@ def flashvsr(pipe, frames, scale, color_fix, tiled_vae, tiled_dit, tile_size, ti
 
             output_tile_gpu = pipe(
                 prompt="", negative_prompt="", cfg_scale=1.0, num_inference_steps=1, seed=seed, tiled=tiled_vae,
-                LQ_video=LQ_tile, num_frames=F, height=th, width=tw, is_full_block=False, if_buffer=True,
+                progress_bar_cmd=cqdm, LQ_video=LQ_tile, num_frames=F, height=th, width=tw, is_full_block=False, if_buffer=True,
                 topk_ratio=sparse_ratio*768*1280/(th*tw), kv_ratio=kv_ratio, local_range=local_range,
                 color_fix=color_fix, unload_dit=unload_dit, force_offload=force_offload
             )
@@ -313,19 +326,19 @@ def flashvsr(pipe, frames, scale, color_fix, tiled_vae, tiled_dit, tile_size, ti
 
             if copy_w > 0 and copy_h > 0:
                 mask = mask_nhwc[:, src_y1:src_y1+copy_h, src_x1:src_x1+copy_w, :]
-                for start in range(0, num_out, FRAMES_PER_CHUNK):
+                for start in cqdm(range(0, num_out, FRAMES_PER_CHUNK)):
                     end = min(start + FRAMES_PER_CHUNK, num_out)
                     tile = crop_video_nhwc(tensor2video(output_tile_gpu[:, start:end]).to("cpu"), sH_tile, sW_tile, pad)
                     region = final_output[start:end, dst_y1:dst_y2, dst_x1:dst_x2, :]
-                    region.copy_((region + tile[:, src_y1:src_y1+copy_h, src_x1:src_x1+copy_w, :] * mask).half())
+                    region.copy_(region + tile[:, src_y1:src_y1+copy_h, src_x1:src_x1+copy_w, :] * mask)
                 weight_sum[:, dst_y1:dst_y2, dst_x1:dst_x2, :] += mask
 
             del LQ_tile, output_tile_gpu, input_tile
             clean_vram()
             
         weight_sum[weight_sum == 0] = 1.0
-        for chunk in final_output.split(FRAMES_PER_CHUNK):
-            chunk.copy_(chunk.half().div_(weight_sum))
+        for chunk in cqdm(final_output.split(FRAMES_PER_CHUNK)):
+            chunk.div_(weight_sum)
     else:
         log("[FlashVSR] Preparing frames...")
         LQ, th, tw, F, sH, sW, pad = prepare_input_tensor(frames, padded_frames, _device, scale=scale, dtype=dtype, output_device=LQ_device)
@@ -344,7 +357,6 @@ def flashvsr(pipe, frames, scale, color_fix, tiled_vae, tiled_dit, tile_size, ti
         del video, LQ
         clean_vram()
 
-    final_output = final_output.to('cpu', dtype=torch.float32)  
     log("[FlashVSR] Done.", message_type='info')
     if frames.shape[0] == 1:
         final_output_gpu = final_output.to(_device)
