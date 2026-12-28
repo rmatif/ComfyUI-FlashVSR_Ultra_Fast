@@ -257,14 +257,31 @@ class TAEHV(nn.Module):
         """
         trim_flag = self.mem[-8] is None  # keeps original relative check
 
-        if cond is not None:
-            x = torch.cat([self.pixel_shuffle(cond), x], dim=2)
-
-        x, self.mem = apply_model_with_memblocks(self.decoder, x, parallel, show_progress_bar, mem=self.mem)
+        if parallel:
+            if cond is not None:
+                x = torch.cat([self.pixel_shuffle(cond), x], dim=2)
+            x, self.mem = apply_model_with_memblocks(self.decoder, x, parallel, show_progress_bar, mem=self.mem)
+        else:
+            x = self._decode_steps(x, cond, show_progress_bar)
 
         if trim_flag:
             return x[:, self.frames_to_trim:]
         return x
+
+    def _decode_steps(self, x, cond, show_progress_bar):
+        T, stride = x.shape[1], self.pixel_shuffle.ff
+        out = None
+        for t in tqdm(range(T), disable=not show_progress_bar):
+            xt = x[:, t:t+1]
+            if cond is not None:
+                end = cond.shape[2] - (T - 1 - t) * stride
+                xt = torch.cat([self.pixel_shuffle(cond[:, :, max(0, end - stride):end]), xt], dim=2)
+            frames, self.mem = apply_model_with_memblocks(self.decoder, xt, False, False, mem=self.mem)
+            n = frames.shape[1]
+            if out is None:
+                out = frames.new_empty((frames.shape[0], T * n, *frames.shape[2:]))
+            out[:, t*n:(t+1)*n] = frames
+        return out
 
     def forward(self, *args, **kwargs):
         raise NotImplementedError("Decoder-only model: call decode_video(...) instead.")

@@ -128,7 +128,6 @@ class TorchColorCorrectorWavelet(nn.Module):
             out = self._unflatten_time(out4, B, f)
             return out
 
-        outs = []
         for start in range(0, f, chunk_size):
             end = min(start + chunk_size, f)
             hq_chunk = hq_image[:, :, start:end]
@@ -142,10 +141,8 @@ class TorchColorCorrectorWavelet(nn.Module):
             else:
                 raise ValueError(f"未知 method: {method}")
             out4 = torch.clamp(out4, *clip_range)
-            out_chunk = self._unflatten_time(out4, B_, f_)
-            outs.append(out_chunk)
-        out = torch.cat(outs, dim=2)
-        return out
+            hq_chunk.copy_(self._unflatten_time(out4, B_, f_))
+        return hq_image
 
 
 # -----------------------------
@@ -448,6 +445,7 @@ class FlashVSRTinyPipeline(BasePipeline):
                 self.offload_model(keep_vae=True)
 
             latents = torch.cat(latents_total, dim=2)
+            del pre_cache_k, pre_cache_v, LQ_latents, noise_pred_posi
             
             # Decode
             print("[FlashVSR] Starting VAE decoding...")
