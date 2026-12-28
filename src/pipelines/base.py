@@ -1,4 +1,5 @@
 import torch
+from ..models.utils import clean_vram
 import gc
 import numpy as np
 from PIL import Image
@@ -116,11 +117,7 @@ class BasePipeline(torch.nn.Module):
                             module.onload()
                 else:
                     model.to(self.device)
-        # fresh the cuda cache
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
-        if torch.backends.mps.is_available():
-            torch.mps.empty_cache()
+        clean_vram()
 
     
     def generate_noise(self, shape, seed=None, device="cpu", dtype=torch.float16):

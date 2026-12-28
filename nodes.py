@@ -38,6 +38,8 @@ def model_downlod(model_name="JunhaoZhuang/FlashVSR"):
         log(f"Downloading model '{model_name}' from huggingface...", message_type='info')
         snapshot_download(repo_id=model_name, local_dir=model_dir, local_dir_use_symlinks=False, resume_download=True)
 
+FRAMES_PER_CHUNK = 16
+
 def tensor2video(frames: torch.Tensor):
     video_squeezed = frames.squeeze(0)
     video_permuted = rearrange(video_squeezed, "C F H W -> F H W C")
@@ -84,30 +86,27 @@ def tensor_upscale_then_center_pad(frame_tensor: torch.Tensor, scale: int, sW: i
 
     return upscaled_tensor.squeeze(0)
 
-def prepare_input_tensor(image_tensor: torch.Tensor, device, scale: int = 4, dtype=torch.bfloat16):
-    N0, h0, w0, _ = image_tensor.shape
+def prepare_input_tensor(image_tensor: torch.Tensor, num_frames: int, device, scale: int = 4, dtype=torch.bfloat16, output_device="cpu"):
+    N0, h0, w0, C = image_tensor.shape
     
     multiple = 128
     sW, sH, tW, tH = compute_scaled_and_target_dims(w0, h0, scale=scale, multiple=multiple)
     pad = compute_center_padding(sW, sH, tW, tH)
-    num_frames_with_padding = N0 + 4
+    num_frames_with_padding = num_frames + 4
     F = largest_8n1_leq(num_frames_with_padding)
     
     if F == 0:
         raise RuntimeError(f"Not enough frames after padding. Got {num_frames_with_padding}.")
     
-    frames = []
+    vid = torch.empty((F, C, tH, tW), dtype=dtype, device=output_device)
     for i in range(F):
         frame_idx = min(i, N0 - 1)
         frame_slice = image_tensor[frame_idx].to(device)
-        tensor_chw = tensor_upscale_then_center_pad(frame_slice, scale=scale, sW=sW, sH=sH, pad=pad).to('cpu').to(dtype) * 2.0 - 1.0
-        frames.append(tensor_chw)
+        vid[i] = tensor_upscale_then_center_pad(frame_slice, scale=scale, sW=sW, sH=sH, pad=pad).to('cpu').to(dtype) * 2.0 - 1.0
         del frame_slice
 
-    vid_stacked = torch.stack(frames, 0)
-    vid_final = vid_stacked.permute(1, 0, 2, 3).unsqueeze(0)
+    vid_final = vid.permute(1, 0, 2, 3).unsqueeze(0)
     
-    del vid_stacked
     clean_vram()
     
     return vid_final, tH, tW, F, sH, sW, pad
@@ -264,33 +263,28 @@ class cqdm:
         return self.total
 
 def flashvsr(pipe, frames, scale, color_fix, tiled_vae, tiled_dit, tile_size, tile_overlap, unload_dit, sparse_ratio, kv_ratio, local_range, seed, force_offload):
-    _frames = frames
     _device = pipe.device
     dtype = pipe.torch_dtype
 
-    add = next_8n5(frames.shape[0]) - frames.shape[0]
-    padding_frames = frames[-1:, :, :, :].repeat(add, 1, 1, 1)
-    _frames = torch.cat([frames, padding_frames], dim=0)
+    padded_frames = next_8n5(frames.shape[0])
+    LQ_device = "cpu" if isinstance(pipe, FlashVSRTinyLongPipeline) else _device
 
     if tiled_dit:
-        N, H, W, C = _frames.shape
+        num_out, H, W, C = frames.shape
+        if num_out == 1:
+            num_out = padded_frames
         out_H, out_W = H * scale, W * scale
 
-        final_output_canvas = torch.zeros(
-            (N, out_H, out_W, C),
-            dtype=torch.float16,
-            device="cpu"
-        )
-        weight_sum_canvas = torch.zeros_like(final_output_canvas)
+        # Every step rounds these values to fp16: the rounding is part of the output.
+        final_output = torch.zeros((num_out, out_H, out_W, C), dtype=torch.float32)
+        weight_sum = torch.zeros((1, out_H, out_W, 1), dtype=torch.float16)
         tile_coords = calculate_tile_coords(H, W, tile_size, tile_overlap)
 
         for i, (x1, y1, x2, y2) in enumerate(cqdm(tile_coords, desc="Processing Tiles")):
             log(f"[FlashVSR] Processing tile {i+1}/{len(tile_coords)}: coords ({x1},{y1}) to ({x2},{y2})", message_type='info')
-            input_tile = _frames[:, y1:y2, x1:x2, :]
+            input_tile = frames[:, y1:y2, x1:x2, :]
 
-            LQ_tile, th, tw, F, sH_tile, sW_tile, pad = prepare_input_tensor(input_tile, _device, scale=scale, dtype=dtype)
-            if not isinstance(pipe, FlashVSRTinyLongPipeline):
-                LQ_tile = LQ_tile.to(_device)
+            LQ_tile, th, tw, F, sH_tile, sW_tile, pad = prepare_input_tensor(input_tile, padded_frames, _device, scale=scale, dtype=dtype, output_device=LQ_device)
 
             output_tile_gpu = pipe(
                 prompt="", negative_prompt="", cfg_scale=1.0, num_inference_steps=1, seed=seed, tiled=tiled_vae,
@@ -299,14 +293,8 @@ def flashvsr(pipe, frames, scale, color_fix, tiled_vae, tiled_dit, tile_size, ti
                 color_fix=color_fix, unload_dit=unload_dit, force_offload=force_offload
             )
 
-            processed_tile_cpu = tensor2video(output_tile_gpu).to("cpu")
-            processed_tile_cpu = crop_video_nhwc(processed_tile_cpu, sH_tile, sW_tile, pad)
-
-            overlap_px = min(tile_overlap * scale, processed_tile_cpu.shape[1], processed_tile_cpu.shape[2])
-            mask_nchw = create_feather_mask(
-                (processed_tile_cpu.shape[1], processed_tile_cpu.shape[2]),
-                overlap_px
-            ).to("cpu")
+            overlap_px = min(tile_overlap * scale, sH_tile, sW_tile)
+            mask_nchw = create_feather_mask((sH_tile, sW_tile), overlap_px)
             mask_nhwc = mask_nchw.permute(0, 2, 3, 1)
 
             out_x1 = x1 * scale
@@ -324,19 +312,23 @@ def flashvsr(pipe, frames, scale, color_fix, tiled_vae, tiled_dit, tile_size, ti
             copy_h = dst_y2 - dst_y1
 
             if copy_w > 0 and copy_h > 0:
-                final_output_canvas[:, dst_y1:dst_y2, dst_x1:dst_x2, :] += processed_tile_cpu[:, src_y1:src_y1+copy_h, src_x1:src_x1+copy_w, :] * mask_nhwc[:, src_y1:src_y1+copy_h, src_x1:src_x1+copy_w, :]
-                weight_sum_canvas[:, dst_y1:dst_y2, dst_x1:dst_x2, :] += mask_nhwc[:, src_y1:src_y1+copy_h, src_x1:src_x1+copy_w, :]
+                mask = mask_nhwc[:, src_y1:src_y1+copy_h, src_x1:src_x1+copy_w, :]
+                for start in range(0, num_out, FRAMES_PER_CHUNK):
+                    end = min(start + FRAMES_PER_CHUNK, num_out)
+                    tile = crop_video_nhwc(tensor2video(output_tile_gpu[:, start:end]).to("cpu"), sH_tile, sW_tile, pad)
+                    region = final_output[start:end, dst_y1:dst_y2, dst_x1:dst_x2, :]
+                    region.copy_((region + tile[:, src_y1:src_y1+copy_h, src_x1:src_x1+copy_w, :] * mask).half())
+                weight_sum[:, dst_y1:dst_y2, dst_x1:dst_x2, :] += mask
 
-            del LQ_tile, output_tile_gpu, processed_tile_cpu, input_tile
+            del LQ_tile, output_tile_gpu, input_tile
             clean_vram()
             
-        weight_sum_canvas[weight_sum_canvas == 0] = 1.0
-        final_output = final_output_canvas / weight_sum_canvas
+        weight_sum[weight_sum == 0] = 1.0
+        for chunk in final_output.split(FRAMES_PER_CHUNK):
+            chunk.copy_(chunk.half().div_(weight_sum))
     else:
         log("[FlashVSR] Preparing frames...")
-        LQ, th, tw, F, sH, sW, pad = prepare_input_tensor(_frames, _device, scale=scale, dtype=dtype)
-        if not isinstance(pipe, FlashVSRTinyLongPipeline):
-            LQ = LQ.to(_device)
+        LQ, th, tw, F, sH, sW, pad = prepare_input_tensor(frames, padded_frames, _device, scale=scale, dtype=dtype, output_device=LQ_device)
         log(f"[FlashVSR] Processing {frames.shape[0]} frames...", message_type='info')
         
         video = pipe(

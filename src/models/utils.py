@@ -1,4 +1,4 @@
-import torch, os, gc
+import torch, os, gc, sys, ctypes
 from safetensors import safe_open
 from contextlib import contextmanager
 from einops import rearrange, repeat
@@ -189,6 +189,9 @@ def hash_state_dict_keys(state_dict, with_shape=True):
 
 def clean_vram():
     gc.collect()
+    if sys.platform == "linux":
+        # glibc otherwise keeps GBs of freed model weights.
+        ctypes.CDLL(None).malloc_trim(0)
     if torch.cuda.is_available():
         torch.cuda.empty_cache()
         torch.cuda.ipc_collect()
